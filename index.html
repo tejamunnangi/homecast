@@ -172,6 +172,7 @@ function startTV() {
   show('tv');
   try { history.replaceState(null, '', location.pathname + '?tv'); } catch (e) {}
   makeTvPeer(load('tvCode') || randCode());
+  idbClear().catch(() => {}); // free space left over from last time
 }
 
 function makeTvPeer(code) {
@@ -200,28 +201,104 @@ function showCode(code) {
   else $('qrBox').classList.add('hidden');
 }
 
+/* --- TV storage: incoming video is saved to the TV's disk (IndexedDB) in 8 MB pieces,
+   so large videos don't have to fit in the browser's memory. --- */
+const DISK_PIECE = 8 * 1024 * 1024;
+let dbPromise = null;
+function openDb() {
+  if (!dbPromise) dbPromise = new Promise((res, rej) => {
+    if (!window.indexedDB) return rej(new Error('no IndexedDB'));
+    const r = indexedDB.open('homecast', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('chunks');
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+  return dbPromise;
+}
+async function idb(mode, fn) {
+  const db = await openDb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction('chunks', mode), req = fn(tx.objectStore('chunks'));
+    tx.oncomplete = () => res(req && req.result);
+    tx.onerror = tx.onabort = () => rej(tx.error || new Error('storage error'));
+  });
+}
+const idbClear = () => idb('readwrite', s => s.clear());
+const idbPut = (blob, key) => idb('readwrite', s => s.put(blob, key));
+const idbAll = () => idb('readonly', s => s.getAll());
+try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
+
+function unloadMedia() {
+  const v = $('video');
+  v.pause(); v.removeAttribute('src'); v.load(); $('img').removeAttribute('src');
+  if (curUrl) { URL.revokeObjectURL(curUrl); curUrl = null; }
+}
+
+function rxFail(r, msg) {
+  if (r.failed) return;
+  r.failed = true; r.pending = []; r.pendingBytes = 0;
+  if (rx === r) rx = null;
+  $('tvRx').classList.add('hidden');
+  tvStatus(msg); flashBadge(msg, 8000);
+  send({ type: 'rxerror', reason: msg });
+}
+
+function flushPiece(r) {
+  if (!r.pendingBytes || r.failed) return;
+  const blob = new Blob(r.pending), key = r.piece++;
+  r.pending = []; r.pendingBytes = 0;
+  if (!r.disk) { r.mem.push(blob); return; }
+  r.writing = r.writing.then(() => r.failed ? null : idbPut(blob, key)).then(() => {
+    r.written += blob.size;
+    send({ type: 'ack', got: r.written });
+  }).catch(e => rxFail(r, 'TV storage is full or unavailable (' + (e && e.name || 'error') + '). Try a smaller video.'));
+}
+
 function onTvData(d) {
   if (typeof d === 'string') { let m; try { m = JSON.parse(d); } catch (e) { return; } return tvMsg(m); }
-  if (!rx) return;
-  rx.chunks.push(d);
-  rx.got += d.byteLength || d.size || 0;
+  const r = rx;
+  if (!r || r.failed) return;
+  const n = d.byteLength || d.size || 0;
+  r.pending.push(d); r.pendingBytes += n; r.got += n;
+  if (!r.disk) send({ type: 'ack', got: r.got });
+  if (r.pendingBytes >= DISK_PIECE) flushPiece(r);
   const now = performance.now();
-  if (now - rx.last > 250) { rx.last = now; $('tvRxBar').style.width = (100 * rx.got / rx.size).toFixed(1) + '%'; }
+  if (now - r.last > 250) { r.last = now; $('tvRxBar').style.width = (100 * r.got / r.size).toFixed(1) + '%'; }
 }
 
 function tvMsg(m) {
   if (m.type === 'meta') {
-    rx = { ...m, chunks: [], got: 0, last: 0 };
+    if (rx) rx.failed = true;
+    const r = rx = { ...m, pending: [], pendingBytes: 0, got: 0, written: 0, piece: 0, last: 0, disk: true, mem: [], failed: false };
     $('tvRx').classList.remove('hidden');
     $('tvRxName').textContent = `Receiving ${m.name} (${fmtMB(m.size)})`;
     $('tvRxBar').style.width = '0';
     if (!$('stage').classList.contains('hidden')) flashBadge('Receiving next file…', 4000);
+    // free the previous video, wipe old pieces, check space; data arriving meanwhile waits in pending
+    unloadMedia(); $('stage').classList.add('hidden'); $('tapPlay').classList.add('hidden');
+    r.writing = (async () => {
+      try { await idbClear(); }
+      catch (e) { r.disk = false; send({ type: 'ack', got: r.got }); return; }
+      try {
+        if (navigator.storage && navigator.storage.estimate) {
+          const est = await navigator.storage.estimate();
+          const free = (est.quota || 0) - (est.usage || 0);
+          if (est.quota && free < m.size * 1.05) rxFail(r, `Not enough space on the TV: needs ${fmtMB(m.size)}, about ${fmtMB(Math.max(0, free))} free. Try a smaller video.`);
+        }
+      } catch (e) {}
+    })();
   } else if (m.type === 'done' && rx) {
-    const blob = new Blob(rx.chunks, { type: rx.mime });
     const r = rx; rx = null;
-    $('tvRx').classList.add('hidden');
-    playMedia(blob, r.kind, r.name);
-    send({ type: 'received' });
+    flushPiece(r);
+    $('tvRxName').textContent = 'Preparing video…';
+    r.writing.then(async () => {
+      if (r.failed) return;
+      const parts = r.disk ? await idbAll() : r.mem;
+      const blob = new Blob(parts, { type: r.mime });
+      $('tvRx').classList.add('hidden');
+      playMedia(blob, r.kind, r.name);
+      send({ type: 'received' });
+    }).catch(e => rxFail(r, 'Could not load the saved video (' + (e && e.name || 'error') + ').'));
   } else if (m.type === 'cmd') cmd(m);
 }
 
@@ -254,9 +331,9 @@ function cmd(m) {
     case 'volup': v.volume = Math.min(1, v.volume + 0.1); flashBadge('Volume ' + Math.round(v.volume * 100) + '%'); break;
     case 'voldown': v.volume = Math.max(0, v.volume - 0.1); flashBadge('Volume ' + Math.round(v.volume * 100) + '%'); break;
     case 'stop':
-      v.pause(); v.removeAttribute('src'); v.load(); $('img').removeAttribute('src');
+      unloadMedia();
       $('stage').classList.add('hidden'); $('tapPlay').classList.add('hidden');
-      if (curUrl) { URL.revokeObjectURL(curUrl); curUrl = null; }
+      if (!rx) idbClear().catch(() => {});
       break;
   }
   sendStatus();
