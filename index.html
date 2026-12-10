@@ -62,7 +62,7 @@ small.note{display:block;margin-top:10px;color:var(--muted);font-size:13px;line-
 </head>
 <body>
 
-<section id="home" class="hidden">
+<section id="home">
   <h1>Home Cast</h1>
   <p class="muted">Send videos and photos from your phone to the TV</p>
   <div class="choices">
@@ -133,6 +133,20 @@ small.note{display:block;margin-top:10px;color:var(--muted);font-size:13px;line-
   </div>
 </section>
 
+<script>
+window.addEventListener('error', function (e) {
+  var d = document.getElementById('bootErr');
+  if (!d) { d = document.createElement('div'); d.id = 'bootErr'; d.style.cssText = 'position:fixed;left:0;right:0;bottom:0;padding:14px 16px;background:#5a1f1f;color:#fff;font:16px system-ui;z-index:99'; document.body.appendChild(d); }
+  d.textContent = 'Page error: ' + (e.message || 'a script failed to load') + '. The uploaded file may be incomplete; re-upload index.html.';
+}, true);
+setTimeout(function () {
+  if (window.__hcReady) return;
+  var d = document.createElement('div');
+  d.style.cssText = 'position:fixed;left:0;right:0;bottom:0;padding:14px 16px;background:#5a1f1f;color:#fff;font:16px system-ui;z-index:99';
+  d.textContent = 'The page did not finish starting. The uploaded index.html is probably incomplete, or the internet connection is blocked. Re-upload the file and reload.';
+  if (!document.getElementById('bootErr')) document.body.appendChild(d);
+}, 4000);
+</script>
 <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <script>
@@ -407,6 +421,14 @@ document.querySelectorAll('#ctrls button[data-a]').forEach(b => b.onclick = () =
 $('seek').addEventListener('input', () => { dragging = true; $('tNow').textContent = fmtT(lastDur * $('seek').value / 1000); });
 $('seek').addEventListener('change', () => { dragging = false; phCmd({ a: 'seek', t: lastDur * $('seek').value / 1000 }); });
 
+/* homecast build 4 */
 /* ================= START (runs last, after everything above is defined) ================= */
 if (typeof Peer === 'undefined') {
-  document.body.innerHTML = '<p style="padding:24px;font-size:22px">Could not load the connection libra
+  document.body.innerHTML = '<p style="padding:24px;font-size:22px">Could not load the connection library. Check the internet connection and reload.</p>';
+} else if (params.has('join')) startPhone(params.get('join'));
+else if (params.has('tv')) startTV();
+else { show('home'); $('btnTv').focus(); }
+window.__hcReady = true;
+</script>
+</body>
+</html>
