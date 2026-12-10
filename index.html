@@ -303,35 +303,82 @@ function connectPhone() {
 }
 
 $('pick').onclick = () => $('file').click();
-$('file').onchange = () => {
+// Read the whole file into memory right after picking. Chrome on Android can lose
+// read access to large picked files part-way through slice-by-slice reads.
+let fileData = null, fileMeta = null, loadToken = 0;
+function setTx(pct, right) {
+  $('tx').classList.remove('hidden');
+  $('txBar').style.width = pct.toFixed(1) + '%';
+  $('txPct').textContent = pct.toFixed(0) + '%';
+  $('txRate').textContent = right || '';
+}
+async function readAll(f, onProgress) {
+  const out = new Uint8Array(f.size);
+  let off = 0;
+  if (f.stream) {
+    const reader = f.stream().getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (off + value.byteLength > out.length) throw new Error('file size changed while reading');
+      out.set(value, off); off += value.byteLength;
+      onProgress(off);
+    }
+  } else {
+    out.set(new Uint8Array(await f.arrayBuffer())); off = f.size; onProgress(off);
+  }
+  if (off !== f.size) throw new Error('only part of the file could be read');
+  return out;
+}
+$('file').onchange = async () => {
   const f = $('file').files[0];
-  $('fileInfo').textContent = f ? `${f.name} · ${fmtMB(f.size)}` : '';
-  $('send').disabled = !f;
-};
-$('send').onclick = () => sendFile().catch(e => { sending = false; $('send').disabled = false; phStatus('Send failed: ' + e.message, 'bad'); });
-
-async function sendFile() {
-  const f = $('file').files[0];
-  if (!f || !phConn || !phConn.open || sending) return;
-  sending = true; $('send').disabled = true; $('pick').disabled = true;
-  let wake = null; try { if ('wakeLock' in navigator) wake = await navigator.wakeLock.request('screen'); } catch (e) {}
+  const token = ++loadToken;
+  fileData = null; fileMeta = null; $('send').disabled = true;
+  if (!f) { $('fileInfo').textContent = ''; return; }
+  $('fileInfo').textContent = `${f.name} · ${fmtMB(f.size)} · loading…`;
   const kind = f.type.startsWith('image/') ? 'image' : 'video';
   const mime = f.type || (kind === 'image' ? 'image/jpeg' : 'video/mp4');
+  let last = 0;
+  try {
+    const data = await readAll(f, got => {
+      const now = performance.now();
+      if (token === loadToken && (now - last > 200 || got === f.size)) { last = now; setTx(100 * got / f.size, 'Loading from phone'); }
+    });
+    if (token !== loadToken) return;
+    fileData = data; fileMeta = { name: f.name, size: f.size, mime, kind };
+    $('fileInfo').textContent = `${f.name} · ${fmtMB(f.size)} · ready ✓`;
+    setTx(0, ''); $('tx').classList.add('hidden');
+    $('send').disabled = false;
+  } catch (e) {
+    if (token !== loadToken) return;
+    $('tx').classList.add('hidden');
+    $('fileInfo').textContent = `${f.name} · couldn't be read`;
+    phStatus('Could not read that file (' + (e.message || e.name) + '). Pick it again using Files → Downloads, not the Photos picker.', 'bad');
+  }
+};
+$('send').onclick = () => sendFile().catch(e => { sending = false; $('send').disabled = !fileData; $('pick').disabled = false; phStatus('Send failed: ' + e.message, 'bad'); });
+
+async function sendFile() {
+  if (!fileData || !phConn || !phConn.open || sending) return;
+  const data = fileData, meta = fileMeta, size = data.byteLength;
+  sending = true; $('send').disabled = true; $('pick').disabled = true;
+  let wake = null; try { if ('wakeLock' in navigator) wake = await navigator.wakeLock.request('screen'); } catch (e) {}
   const dc = phConn.dataChannel;
   dc.bufferedAmountLowThreshold = LOW;
-  dc.send(JSON.stringify({ type: 'meta', name: f.name, size: f.size, mime, kind }));
+  dc.send(JSON.stringify({ type: 'meta', ...meta }));
+  phStatus('Sending to TV…', 'muted');
   $('tx').classList.remove('hidden');
   let off = 0, t0 = performance.now(), last = 0;
   try {
-    while (off < f.size) {
+    while (off < size) {
       if (dc.readyState !== 'open') throw new Error('connection closed');
       if (dc.bufferedAmount > HIGH) await new Promise(r => { const h = () => { dc.removeEventListener('bufferedamountlow', h); r(); }; dc.addEventListener('bufferedamountlow', h); });
-      const buf = await f.slice(off, off + CHUNK).arrayBuffer();
+      const buf = data.slice(off, off + CHUNK).buffer;
       dc.send(buf); off += buf.byteLength;
       const now = performance.now();
-      if (now - last > 200 || off === f.size) {
+      if (now - last > 200 || off === size) {
         last = now;
-        const pct = 100 * off / f.size;
+        const pct = 100 * off / size;
         $('txBar').style.width = pct.toFixed(1) + '%';
         $('txPct').textContent = pct.toFixed(0) + '%';
         $('txRate').textContent = (off / 1048576 / ((now - t0) / 1000)).toFixed(1) + ' MB/s';
@@ -340,7 +387,7 @@ async function sendFile() {
     dc.send(JSON.stringify({ type: 'done' }));
     phStatus('Finishing on TV…');
   } finally {
-    sending = false; $('send').disabled = false; $('pick').disabled = false;
+    sending = false; $('send').disabled = !fileData; $('pick').disabled = false;
     try { if (wake) wake.release(); } catch (e) {}
   }
 }
@@ -364,7 +411,4 @@ function onPhData(d) {
 function phCmd(o) { if (phConn && phConn.open && !sending) phConn.dataChannel.send(JSON.stringify({ type: 'cmd', ...o })); }
 document.querySelectorAll('#ctrls button[data-a]').forEach(b => b.onclick = () => phCmd({ a: b.dataset.a }));
 $('seek').addEventListener('input', () => { dragging = true; $('tNow').textContent = fmtT(lastDur * $('seek').value / 1000); });
-$('seek').addEventListener('change', () => { dragging = false; phCmd({ a: 'seek', t: lastDur * $('seek').value / 1000 }); });
-</script>
-</body>
-</html>
+$('seek').addEventListene
