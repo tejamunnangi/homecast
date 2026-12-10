@@ -77,6 +77,10 @@ small.note{display:block;margin-top:10px;color:var(--muted);font-size:13px;line-
       <div class="label">TV code</div>
       <div id="tvCode">····</div>
       <div id="tvStatus">Starting…</div>
+      <div id="lastBox" class="hidden" style="margin-top:26px">
+        <button id="playLast" class="primary" style="font-size:26px;padding:18px 30px">▶ Play saved video</button>
+        <div id="lastName" class="muted" style="margin-top:10px;font-size:18px"></div>
+      </div>
       <div id="tvRx" class="hidden">
         <div id="tvRxName" class="muted"></div>
         <div class="bar"><i id="tvRxBar"></i></div>
@@ -88,7 +92,7 @@ small.note{display:block;margin-top:10px;color:var(--muted);font-size:13px;line-
     </div>
   </div>
   <div id="stage" class="hidden">
-    <video id="video" playsinline controls class="hidden"></video>
+    <video id="video" playsinline controls loop class="hidden"></video>
     <img id="img" alt="" class="hidden">
   </div>
   <div id="badge" class="hidden"></div>
@@ -152,7 +156,7 @@ setTimeout(function () {
 <script>
 const $ = id => document.getElementById(id);
 const PREFIX = 'homecast-v1-';
-const CHUNK = 64 * 1024, HIGH = 4 * 1024 * 1024, LOW = 512 * 1024;
+const CHUNK = 64 * 1024, HIGH = 4 * 1024 * 1024, LOW = 512 * 1024, WINDOW = 24 * 1024 * 1024;
 const params = new URLSearchParams(location.search);
 const store = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
 const load = k => { try { return localStorage.getItem(k); } catch (e) { return null; } };
@@ -172,8 +176,24 @@ function startTV() {
   show('tv');
   try { history.replaceState(null, '', location.pathname + '?tv'); } catch (e) {}
   makeTvPeer(load('tvCode') || randCode());
-  idbClear().catch(() => {}); // free space left over from last time
+  showSaved();
 }
+async function showSaved() {
+  try {
+    const meta = await idbGet('meta');
+    if (!meta) return $('lastBox').classList.add('hidden');
+    $('lastName').textContent = `${meta.name} · ${fmtMB(meta.size)} · kept on this TV`;
+    $('lastBox').classList.remove('hidden');
+    $('playLast').focus();
+  } catch (e) {}
+}
+$('playLast').onclick = async () => {
+  try {
+    const meta = await idbGet('meta'), parts = await idbAll();
+    if (!meta || !parts.length) return flashBadge('No saved video found');
+    playMedia(new Blob(parts, { type: meta.mime }), meta.kind, meta.name);
+  } catch (e) { flashBadge('Could not open the saved video'); }
+};
 
 function makeTvPeer(code) {
   tvPeer = new Peer(PREFIX + code, { debug: 0 });
@@ -225,7 +245,8 @@ async function idb(mode, fn) {
 }
 const idbClear = () => idb('readwrite', s => s.clear());
 const idbPut = (blob, key) => idb('readwrite', s => s.put(blob, key));
-const idbAll = () => idb('readonly', s => s.getAll());
+const idbAll = () => idb('readonly', s => s.getAll(IDBKeyRange.bound(0, Number.MAX_SAFE_INTEGER)));
+const idbGet = key => idb('readonly', s => s.get(key));
 try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
 
 function unloadMedia() {
@@ -294,6 +315,7 @@ function tvMsg(m) {
     r.writing.then(async () => {
       if (r.failed) return;
       const parts = r.disk ? await idbAll() : r.mem;
+      if (r.disk) idbPut({ name: r.name, size: r.size, mime: r.mime, kind: r.kind }, 'meta').catch(() => {});
       const blob = new Blob(parts, { type: r.mime });
       $('tvRx').classList.add('hidden');
       playMedia(blob, r.kind, r.name);
@@ -333,7 +355,7 @@ function cmd(m) {
     case 'stop':
       unloadMedia();
       $('stage').classList.add('hidden'); $('tapPlay').classList.add('hidden');
-      if (!rx) idbClear().catch(() => {});
+      showSaved();
       break;
   }
   sendStatus();
@@ -352,7 +374,8 @@ function flashBadge(t, ms = 2500) {
 }
 
 /* ================= PHONE ================= */
-let phPeer, phConn, sending = false, dragging = false, lastDur = 0;
+let phPeer, phConn, sending = false, dragging = false, lastDur = 0, acked = 0, ackWake = null, tvError = null;
+const wakeAck = () => { if (ackWake) { const w = ackWake; ackWake = null; w(); } };
 function phStatus(t, cls = '') { const s = $('phStatus'); s.textContent = t; s.className = cls || 'muted'; }
 
 function startPhone(code) {
@@ -450,6 +473,7 @@ async function sendFile() {
   let wake = null; try { if ('wakeLock' in navigator) wake = await navigator.wakeLock.request('screen'); } catch (e) {}
   const dc = phConn.dataChannel;
   dc.bufferedAmountLowThreshold = LOW;
+  acked = 0; tvError = null;
   dc.send(JSON.stringify({ type: 'meta', ...meta }));
   phStatus('Sending to TV…', 'muted');
   $('tx').classList.remove('hidden');
@@ -457,6 +481,9 @@ async function sendFile() {
   try {
     while (off < size) {
       if (dc.readyState !== 'open') throw new Error('connection closed');
+      // don't run more than WINDOW ahead of what the TV has saved
+      while (off - acked > WINDOW && !tvError && dc.readyState === 'open') await new Promise(r => { ackWake = r; setTimeout(wakeAck, 2000); });
+      if (tvError) throw new Error(tvError);
       if (dc.bufferedAmount > HIGH) await new Promise(r => { const h = () => { dc.removeEventListener('bufferedamountlow', h); r(); }; dc.addEventListener('bufferedamountlow', h); });
       const buf = data.slice(off, off + CHUNK).buffer;
       dc.send(buf); off += buf.byteLength;
@@ -469,6 +496,7 @@ async function sendFile() {
         $('txRate').textContent = (off / 1048576 / ((now - t0) / 1000)).toFixed(1) + ' MB/s';
       }
     }
+    if (tvError) throw new Error(tvError);
     dc.send(JSON.stringify({ type: 'done' }));
     phStatus('Finishing on TV…');
   } finally {
@@ -481,6 +509,8 @@ function onPhData(d) {
   if (typeof d !== 'string') return;
   let m; try { m = JSON.parse(d); } catch (e) { return; }
   if (m.type === 'received') { phStatus('Showing on TV ✓', 'ok'); }
+  if (m.type === 'ack') { acked = m.got; wakeAck(); }
+  if (m.type === 'rxerror') { tvError = m.reason; wakeAck(); phStatus(m.reason, 'bad'); }
   if (m.type === 'status') {
     const on = m.kind === 'video';
     $('ctrls').classList.toggle('hidden', m.kind === 'none');
@@ -498,7 +528,7 @@ document.querySelectorAll('#ctrls button[data-a]').forEach(b => b.onclick = () =
 $('seek').addEventListener('input', () => { dragging = true; $('tNow').textContent = fmtT(lastDur * $('seek').value / 1000); });
 $('seek').addEventListener('change', () => { dragging = false; phCmd({ a: 'seek', t: lastDur * $('seek').value / 1000 }); });
 
-/* homecast build 4 */
+/* homecast build 5 */
 /* ================= START (runs last, after everything above is defined) ================= */
 if (typeof Peer === 'undefined') {
   document.body.innerHTML = '<p style="padding:24px;font-size:22px">Could not load the connection library. Check the internet connection and reload.</p>';
